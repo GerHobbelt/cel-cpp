@@ -32,6 +32,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "base/builtins.h"
 #include "common/internal/attribute_trail.h"
 #include "common/value.h"
 #include "common/value_kind.h"
@@ -44,7 +45,6 @@
 #include "eval/eval/equality_steps.h"
 #include "eval/eval/ident_step.h"
 #include "eval/eval/lazy_init_step.h"
-#include "eval/eval/logic_step.h"
 #include "internal/status_macros.h"
 #include "runtime/activation_interface.h"
 #include "runtime/internal/errors.h"
@@ -76,6 +76,14 @@
   } while (false)
 
 namespace google::api::expr::runtime {
+
+struct ExpressionStepData {
+  [[nodiscard]]
+  ABSL_ATTRIBUTE_ALWAYS_INLINE static const ExpressionStep::Data& Get(
+      const ExpressionStep& step ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+    return step.u_;
+  }
+};
 
 void FlatExpressionEvaluatorState::Reset() {
   if (!dirty_) {
@@ -160,6 +168,66 @@ int64_t OneMinusArgCount(size_t count) {
   ABSL_DCHECK(count <=
               static_cast<size_t>(std::numeric_limits<int64_t>::max()));
   return 1 - static_cast<int64_t>(count);
+}
+
+absl::Status LookupIdent(absl::string_view name, ExecutionFrame& frame,
+                         cel::Value& result, AttributeTrail& attribute) {
+  if (frame.attribute_tracking_enabled() &&
+      (AttributeLeadMatch)(frame.unknown_attributes(), frame.known_attributes(),
+                           frame.missing_attributes(), name, result, attribute,
+                           frame.unknown_tree())) {
+    return absl::OkStatus();
+  }
+
+  CEL_ASSIGN_OR_RETURN(
+      bool found, frame.activation().FindVariable(name, frame.descriptor_pool(),
+                                                  frame.message_factory(),
+                                                  frame.arena(), &result));
+
+  if (found) {
+    if (ABSL_PREDICT_FALSE(frame.attribute_tracking_enabled() &&
+                           result.IsUnknown())) {
+      // This really only happens in our own tests...
+      result = cel::common_internal::GraftUnknowns(result.GetUnknown(),
+                                                   frame.unknown_tree());
+      attribute = AttributeTrail();
+    }
+    return absl::OkStatus();
+  }
+
+  if (frame.attribute_tracking_enabled()) {
+    attribute = AttributeTrail();
+  }
+  result = cel::ErrorValue::From(
+      cel::runtime_internal::CreateError(absl::StrCat(
+          "No value with name \"", name, "\" found in Activation")),
+      frame.arena());
+
+  return absl::OkStatus();
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateIdentifierStep(
+    ExecutionFrame& frame, const IdentStepInfo& step) {
+  ComprehensionSlot* slot = frame.comprehension_slots().Get(step.slot_index);
+  if (slot->Has()) {
+    frame.value_stack().Push(slot->value(), slot->attribute());
+    return;
+  }
+  if (ABSL_PREDICT_FALSE(step.ident_index >= frame.identifiers().size())) {
+    frame.Abort(absl::InternalError(
+        absl::StrCat("identifier index out of range: ", step.ident_index)));
+    return;
+  }
+  const Identifier& ident = frame.identifiers()[step.ident_index];
+  frame.value_stack().Push(cel::NullValue());
+  if (absl::Status status =
+          LookupIdent(ident.name, frame, frame.value_stack().Peek(),
+                      frame.value_stack().PeekAttribute());
+      !status.ok()) {
+    frame.Abort(std::move(status));
+    return;
+  }
+  slot->Set(frame.value_stack().Peek(), frame.value_stack().PeekAttribute());
 }
 
 ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateReadSlotStep(
@@ -260,38 +328,191 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateMutableListAppendStep(
       absl::InvalidArgumentError("Unexpected call to runtime list append."));
 }
 
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateNotStep(
+    ExecutionFrame& frame) {
+  if (ABSL_PREDICT_FALSE(!frame.value_stack().HasEnough(1))) {
+    frame.Abort(absl::InternalError("Value stack underflow"));
+    return;
+  }
+  const cel::Value& operand = frame.value_stack().Peek();
+
+  switch (operand.kind()) {
+    case cel::ValueKind::kBool:
+      frame.value_stack().PopAndPush(
+          cel::BoolValue{!operand.GetBool().NativeValue()});
+      break;
+    case cel::ValueKind::kUnknown:
+    case cel::ValueKind::kError:
+      // just forward.
+      break;
+    default:
+      frame.value_stack().PopAndPush(cel::ErrorValue::From(
+          cel::runtime_internal::CreateNoMatchingOverloadError(
+              cel::builtin::kNot),
+          frame.arena()));
+      break;
+  }
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateNotStrictlyFalseStep(
+    ExecutionFrame& frame) {
+  if (ABSL_PREDICT_FALSE(!frame.value_stack().HasEnough(1))) {
+    frame.Abort(absl::InternalError("Value stack underflow"));
+    return;
+  }
+  const cel::Value& operand = frame.value_stack().Peek();
+
+  switch (operand.kind()) {
+    case cel::ValueKind::kBool:
+      // just forward.
+      break;
+    case cel::ValueKind::kUnknown:
+    case cel::ValueKind::kError:
+      frame.value_stack().PopAndPush(cel::TrueValue());
+      break;
+    default:
+      frame.value_stack().PopAndPush(cel::ErrorValue::From(
+          cel::runtime_internal::CreateNoMatchingOverloadError(
+              cel::builtin::kNot),
+          frame.arena()));
+      break;
+  }
+}
+
+enum class BoolLogicKind {
+  kAnd,
+  kOr,
+};
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateBoolLogicStep(
+    ExecutionFrame& frame, size_t num_args, BoolLogicKind kind) {
+  if (ABSL_PREDICT_FALSE(!frame.value_stack().HasEnough(num_args))) {
+    frame.Abort(absl::InternalError("Value stack underflow"));
+    return;
+  }
+
+  const bool shortcircuit = kind == BoolLogicKind::kOr;
+  const absl::string_view op_name =
+      kind == BoolLogicKind::kOr ? cel::builtin::kOr : cel::builtin::kAnd;
+  absl::Span<const cel::Value> args = frame.value_stack().GetSpan(num_args);
+  std::optional<size_t> error_pos;
+
+  for (size_t i = 0; i < args.size(); i++) {
+    const cel::Value& arg = args[i];
+    switch (arg.kind()) {
+      case cel::ValueKind::kBool:
+        if (arg.GetBool() == shortcircuit) {
+          frame.value_stack().PopAndPush(num_args,
+                                         cel::BoolValue(shortcircuit));
+          return;
+        }
+        break;
+      case cel::ValueKind::kUnknown:
+        break;
+      case cel::ValueKind::kError:
+      default:
+        if (!error_pos.has_value()) {
+          error_pos = i;
+        }
+        break;
+    }
+  }
+
+  // As opposed to regular function, logical operation treat Unknowns with
+  // higher precedence than error. This is due to the fact that after Unknown
+  // is resolved to actual value, it may short-circuit and thus hide the
+  // error.
+  if (frame.enable_unknowns()) {
+    // Check if unknown?
+    UnknownAccumulator accumulator(frame.unknown_tree());
+    for (const auto& arg : args) {
+      accumulator.MaybeAdd(arg);
+    }
+    if (auto accumulated = std::move(accumulator).Accumulate();
+        accumulated.has_value()) {
+      frame.value_stack().PopAndPush(num_args, *accumulated);
+      return;
+    }
+  }
+
+  if (!error_pos.has_value()) {
+    frame.value_stack().PopAndPush(num_args, cel::BoolValue(!shortcircuit));
+    return;
+  }
+
+  cel::Value result = args[error_pos.value()];
+  if (!result.IsError()) {
+    result = cel::ErrorValue::From(
+        cel::runtime_internal::CreateNoMatchingOverloadError(op_name),
+        frame.arena());
+  }
+  frame.value_stack().PopAndPush(num_args, std::move(result));
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateLazyInitStep(
+    ExecutionFrame& frame, const LazyInitStepInfo& step) {
+  ComprehensionSlot* slot = frame.comprehension_slots().Get(step.slot_index);
+  if (slot->Has()) {
+    frame.value_stack().Push(slot->value(), slot->attribute());
+  } else {
+    frame.Call(step.slot_index, step.subexpression_index);
+  }
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateAssignSlotAndPop(
+    ExecutionFrame& frame, size_t slot_index) {
+  if (ABSL_PREDICT_FALSE(!frame.value_stack().HasEnough(1))) {
+    frame.Abort(absl::InternalError("Stack underflow assigning lazy value"));
+    return;
+  }
+  ComprehensionSlot* slot = frame.comprehension_slots().Get(slot_index);
+  slot->Set(frame.value_stack().Peek(), frame.value_stack().PeekAttribute());
+  frame.value_stack().Pop(1);
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateClearSlotStep(
+    ExecutionFrame& frame, const ClearSlotStepInfo& step) {
+  for (size_t i = 0; i < step.slot_count; ++i) {
+    frame.comprehension_slots().ClearSlot(step.slot_index + i);
+  }
+}
+
 ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateStep(
     ExecutionFrame& frame, const ExpressionStep& step) {
   switch (step.kind()) {
     case ExpressionStepKind::kGenericLogic:
-      step.data().logic->Evaluate(&frame);
+      ExpressionStepData::Get(step).logic->Evaluate(&frame);
       break;
     case ExpressionStepKind::kIntConstant:
-      frame.value_stack().Push(cel::IntValue(step.data().int_val));
+      frame.value_stack().Push(
+          cel::IntValue(ExpressionStepData::Get(step).int_val));
       break;
     case ExpressionStepKind::kBoolConstant:
-      frame.value_stack().Push(cel::BoolValue(step.data().bool_val));
+      frame.value_stack().Push(
+          cel::BoolValue(ExpressionStepData::Get(step).bool_val));
       break;
     case ExpressionStepKind::kDoubleConstant:
-      frame.value_stack().Push(cel::DoubleValue(step.data().double_val));
+      frame.value_stack().Push(
+          cel::DoubleValue(ExpressionStepData::Get(step).double_val));
       break;
     case ExpressionStepKind::kNullConstant:
       frame.value_stack().Push(cel::NullValue());
       break;
     case ExpressionStepKind::kUintConstant:
-      frame.value_stack().Push(cel::UintValue(step.data().uint_val));
+      frame.value_stack().Push(
+          cel::UintValue(ExpressionStepData::Get(step).uint_val));
       break;
     case ExpressionStepKind::kOtherConstant:
-      frame.value_stack().Push(*step.data().other_val);
+      frame.value_stack().Push(*ExpressionStepData::Get(step).other_val);
       break;
     case ExpressionStepKind::kLazyInit:
-      EvaluateLazyInitStep(step.data().lazy_init, frame);
+      EvaluateLazyInitStep(frame, ExpressionStepData::Get(step).lazy_init);
       break;
     case ExpressionStepKind::kAssignSlotAndPop:
-      EvaluateAssignSlotAndPop(step.data().slot_index, frame);
+      EvaluateAssignSlotAndPop(frame, ExpressionStepData::Get(step).slot_index);
       break;
     case ExpressionStepKind::kClearSlots:
-      EvaluateClearSlotStep(step.data().clear_slots, frame);
+      EvaluateClearSlotStep(frame, ExpressionStepData::Get(step).clear_slots);
       break;
     case ExpressionStepKind::kBooleanNot:
       EvaluateNotStep(frame);
@@ -300,51 +521,57 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateStep(
       EvaluateNotStrictlyFalseStep(frame);
       break;
     case ExpressionStepKind::kBooleanOr:
-      EvaluateBoolLogicStep(BoolLogicKind::kOr, step.data().arg_count, frame);
+      EvaluateBoolLogicStep(frame, ExpressionStepData::Get(step).arg_count,
+                            BoolLogicKind::kOr);
       break;
     case ExpressionStepKind::kBooleanAnd:
-      EvaluateBoolLogicStep(BoolLogicKind::kAnd, step.data().arg_count, frame);
+      EvaluateBoolLogicStep(frame, ExpressionStepData::Get(step).arg_count,
+                            BoolLogicKind::kAnd);
       break;
     case ExpressionStepKind::kComprehensionFinish:
-      EvaluateComprehensionFinishStep(step.data().slot_index, frame);
+      EvaluateComprehensionFinishStep(ExpressionStepData::Get(step).slot_index,
+                                      frame);
       break;
     case ExpressionStepKind::kComprehensionNext:
-      step.data().next_step.Evaluate1(&frame);
+      ExpressionStepData::Get(step).next_step.Evaluate1(&frame);
       break;
     case ExpressionStepKind::kComprehensionNext2:
-      step.data().next_step.Evaluate2(&frame);
+      ExpressionStepData::Get(step).next_step.Evaluate2(&frame);
       break;
     case ExpressionStepKind::kComprehensionCond:
-      step.data().cond_step.Evaluate1(&frame);
+      ExpressionStepData::Get(step).cond_step.Evaluate1(&frame);
       break;
     case ExpressionStepKind::kComprehensionCond2:
-      step.data().cond_step.Evaluate2(&frame);
+      ExpressionStepData::Get(step).cond_step.Evaluate2(&frame);
       break;
     case ExpressionStepKind::kReadSlot:
-      EvaluateReadSlotStep(frame, step.data().slot_index);
+      EvaluateReadSlotStep(frame, ExpressionStepData::Get(step).slot_index);
       break;
     case ExpressionStepKind::kBooleanOrJump:
-      EvaluateBoolJumpStep(frame, step.data().bool_jump_step, true);
+      EvaluateBoolJumpStep(frame, ExpressionStepData::Get(step).bool_jump_step,
+                           true);
       break;
     case ExpressionStepKind::kBooleanAndJump:
-      EvaluateBoolJumpStep(frame, step.data().bool_jump_step, false);
+      EvaluateBoolJumpStep(frame, ExpressionStepData::Get(step).bool_jump_step,
+                           false);
       break;
     case ExpressionStepKind::kTernaryJump:
-      EvaluateTernaryJumpStep(frame, step.data().ternary_jump_step);
+      EvaluateTernaryJumpStep(frame,
+                              ExpressionStepData::Get(step).ternary_jump_step);
       break;
     case ExpressionStepKind::kFixedJump:
-      ABSL_DCHECK(step.data().fixed_jump_step.set)
+      ABSL_DCHECK(ExpressionStepData::Get(step).fixed_jump_step.set)
           << "FixedJumpStep did not have a value set.";
-      frame.JumpToOrAbort(step.data().fixed_jump_step.offset);
+      frame.JumpToOrAbort(ExpressionStepData::Get(step).fixed_jump_step.offset);
       break;
     case ExpressionStepKind::kIdentifier:
-      EvaluateIdentifierStep(step.data().ident_step, frame);
+      EvaluateIdentifierStep(frame, ExpressionStepData::Get(step).ident_step);
       break;
     case ExpressionStepKind::kEagerFunction:
-      step.data().eager_function_step->Evaluate(frame);
+      ExpressionStepData::Get(step).eager_function_step->Evaluate(frame);
       break;
     case ExpressionStepKind::kLazyFunction:
-      step.data().lazy_function_step->Evaluate(frame);
+      ExpressionStepData::Get(step).lazy_function_step->Evaluate(frame);
       break;
     case ExpressionStepKind::kFastIn:
       EvaluateFastInStep(frame);
@@ -364,22 +591,23 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline void EvaluateStep(
       EvaluateMutableListAppendStep(frame);
       break;
     case ExpressionStepKind::kCreateList:
-      EvaluateListStep(*step.data().create_list_step, frame);
+      EvaluateListStep(*ExpressionStepData::Get(step).create_list_step, frame);
       break;
     case ExpressionStepKind::kCreateSmallList:
-      EvaluateSmallListStep(step.data().create_small_list_step, frame);
+      EvaluateSmallListStep(
+          ExpressionStepData::Get(step).create_small_list_step, frame);
       break;
     case ExpressionStepKind::kBitIsSet:
-      EvaluateBitIsSetStep(step.data().bitmask, frame);
+      EvaluateBitIsSetStep(ExpressionStepData::Get(step).bitmask, frame);
       break;
     case ExpressionStepKind::kBitAndIsNonZero:
-      EvaluateBitAndIsNonZeroStep(step.data().bitmask, frame);
+      EvaluateBitAndIsNonZeroStep(ExpressionStepData::Get(step).bitmask, frame);
       break;
     case ExpressionStepKind::kBitAndEqual:
-      EvaluateBitAndEqualStep(step.data().bitmask, frame);
+      EvaluateBitAndEqualStep(ExpressionStepData::Get(step).bitmask, frame);
       break;
     case ExpressionStepKind::kBitEqual:
-      EvaluateBitEqualStep(step.data().bitmask, frame);
+      EvaluateBitEqualStep(ExpressionStepData::Get(step).bitmask, frame);
       break;
     case ExpressionStepKind::kMovedFrom:
       frame.Abort(absl::InternalError(
