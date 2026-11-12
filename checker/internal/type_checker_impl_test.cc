@@ -41,6 +41,7 @@
 #include "common/container.h"
 #include "common/decl.h"
 #include "common/expr.h"
+#include "common/format_type_name.h"
 #include "common/source.h"
 #include "common/type.h"
 #include "common/type_introspector.h"
@@ -776,6 +777,169 @@ TEST(TypeCheckerImplTest, FreeMapTypeToDyn) {
   ASSERT_OK_AND_ASSIGN(auto checked_ast, result.ReleaseAst());
   EXPECT_TRUE(checked_ast->type_map().at(1).map_type().key_type().has_dyn());
   EXPECT_TRUE(checked_ast->type_map().at(1).map_type().value_type().has_dyn());
+}
+
+struct TypeDecayTestCase {
+  std::string expr;
+  std::string expected_type;
+  // If set, the expression is expected to fail type checking with an error
+  // containing this substring.
+  std::string error_substring = "";
+};
+
+class TypeDecayTest : public testing::TestWithParam<TypeDecayTestCase> {};
+
+TEST_P(TypeDecayTest, Check) {
+  const TypeDecayTestCase& test_case = GetParam();
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  google::protobuf::Arena arena;
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+
+  TypeCheckerImpl impl(std::move(env));
+  ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst(test_case.expr));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result,
+                       impl.Check(std::move(ast), &arena));
+
+  if (!test_case.error_substring.empty()) {
+    EXPECT_FALSE(result.IsValid());
+    EXPECT_THAT(result.FormatError(), HasSubstr(test_case.error_substring));
+    return;
+  }
+  ASSERT_TRUE(result.IsValid()) << result.FormatError();
+  auto it = result.GetResolvedTypeMap().find(result.GetAst()->root_expr().id());
+  ASSERT_TRUE(it != result.GetResolvedTypeMap().end());
+  EXPECT_EQ(FormatTypeName(it->second), test_case.expected_type);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TypeDecayTest, TypeDecayTest,
+    testing::Values(
+        TypeDecayTestCase{"[type(1), type(2)]", "list(type(int))"},
+        TypeDecayTestCase{"[type(1), type(true)]", "list(type(dyn))"},
+        TypeDecayTestCase{"[type(1), type(true), type(1u)]", "list(type(dyn))"},
+        TypeDecayTestCase{"true ? type(1) : type(1u)", "type(dyn)"},
+        TypeDecayTestCase{"[[type(1)], [type(1u)]]", "list(list(type(dyn)))"},
+        TypeDecayTestCase{"[type([]), type(1)]", "list(type(dyn))"},
+        TypeDecayTestCase{"[type(1), type([])]", "list(type(dyn))"},
+        TypeDecayTestCase{"type(1) == type('a')", "bool"},
+        TypeDecayTestCase{"[{1: type(1)}, {1: type(1u)}]",
+                          "list(map(int, type(dyn)))"},
+        TypeDecayTestCase{"true ? {1: type(1)} : {1: type(1u)}",
+                          "map(int, type(dyn))"},
+        // Mismatched non-type(...) parameters do not unify, even if sibling
+        // type(...) parameters decay.
+        TypeDecayTestCase{"[{1: type(1)}, {'a': type(1u)}]", "list(dyn)"},
+        TypeDecayTestCase{"true ? {1: type(1)} : {'a': type(1u)}", "",
+                          "no matching overload for '_?_:_'"},
+        TypeDecayTestCase{"{1: type(1)} == {'a': type(1u)}", "",
+                          "no matching overload for '_==_'"},
+        TypeDecayTestCase{"[{1: type(1)}] == [{'a': type(1u)}]", "",
+                          "no matching overload for '_==_'"},
+        TypeDecayTestCase{"true ? [{1: type(1)}] : [{'a': type(1u)}]", "",
+                          "no matching overload for '_?_:_'"}));
+
+// Builds expressions with unique ids for hand-constructed test ASTs.
+class TestExprBuilder {
+ public:
+  Expr IntConst(int64_t value) {
+    Expr expr = NewExpr();
+    expr.mutable_const_expr().set_int_value(value);
+    return expr;
+  }
+
+  Expr BoolConst(bool value) {
+    Expr expr = NewExpr();
+    expr.mutable_const_expr().set_bool_value(value);
+    return expr;
+  }
+
+  Expr StringConst(absl::string_view value) {
+    Expr expr = NewExpr();
+    expr.mutable_const_expr().set_string_value(value);
+    return expr;
+  }
+
+  Expr Ident(absl::string_view name) {
+    Expr expr = NewExpr();
+    expr.mutable_ident_expr().set_name(name);
+    return expr;
+  }
+
+  template <typename... Args>
+  Expr Call(absl::string_view function, Args&&... args) {
+    Expr expr = NewExpr();
+    CallExpr& call = expr.mutable_call_expr();
+    call.set_function(function);
+    ((call.add_args() = std::forward<Args>(args)), ...);
+    return expr;
+  }
+
+  template <typename... Args>
+  Expr List(Args&&... elements) {
+    Expr expr = NewExpr();
+    ListExpr& list = expr.mutable_list_expr();
+    (list.add_elements().set_expr(std::forward<Args>(elements)), ...);
+    return expr;
+  }
+
+  // Builds a comprehension over the range `[1, 2]` (iteration variable `i`)
+  // with the given accu_init, loop_condition and loop_step, and result
+  // `__result__`.
+  std::unique_ptr<Ast> ComprehensionAst(Expr accu_init, Expr loop_condition,
+                                        Expr loop_step) {
+    Expr expr = NewExpr();
+    ComprehensionExpr& comprehension = expr.mutable_comprehension_expr();
+    comprehension.set_iter_var("i");
+    comprehension.set_iter_range(List(IntConst(1), IntConst(2)));
+    comprehension.set_accu_var("__result__");
+    comprehension.set_accu_init(std::move(accu_init));
+    comprehension.set_loop_condition(std::move(loop_condition));
+    comprehension.set_loop_step(std::move(loop_step));
+    comprehension.set_result(Ident("__result__"));
+    return std::make_unique<Ast>(std::move(expr), SourceInfo());
+  }
+
+ private:
+  Expr NewExpr() {
+    Expr expr;
+    expr.set_id(next_id_++);
+    return expr;
+  }
+
+  int64_t next_id_ = 1;
+};
+
+TEST(TypeCheckerImplTest, ComprehensionLoopConditionNotBool) {
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  google::protobuf::Arena arena;
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  TypeCheckerImpl impl(std::move(env));
+
+  TestExprBuilder b;
+  std::unique_ptr<Ast> ast =
+      b.ComprehensionAst(/*accu_init=*/b.IntConst(0),
+                         /*loop_condition=*/b.IntConst(1),
+                         /*loop_step=*/b.IntConst(1));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+  EXPECT_FALSE(result.IsValid());
+  EXPECT_THAT(result.GetIssues(),
+              Contains(IsIssueWithSubstring(
+                  Severity::kError, "expected type 'bool' but found 'int'")));
+}
+
+TEST(TypeCheckerImplTest, ComprehensionLoopConditionDynIsAccepted) {
+  TypeCheckEnv env(GetSharedTestingDescriptorPool());
+  google::protobuf::Arena arena;
+  ASSERT_THAT(RegisterMinimalBuiltins(&arena, env), IsOk());
+  TypeCheckerImpl impl(std::move(env));
+
+  TestExprBuilder b;
+  std::unique_ptr<Ast> ast = b.ComprehensionAst(
+      /*accu_init=*/b.IntConst(0),
+      /*loop_condition=*/b.Call("dyn", b.BoolConst(true)),
+      /*loop_step=*/b.IntConst(1));
+  ASSERT_OK_AND_ASSIGN(ValidationResult result, impl.Check(std::move(ast)));
+  EXPECT_TRUE(result.IsValid()) << result.FormatError();
 }
 
 TEST(TypeCheckerImplTest, MapTypeWithMixedKeys) {
