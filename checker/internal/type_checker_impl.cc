@@ -70,6 +70,29 @@ bool MatchesBlock(const Expr& expr) {
          call.args()[0].has_list_expr();
 }
 
+// Returns true if the comprehension's loop step is just a reference to the
+// accumulator (e.g. the cel.bind expansion). The accumulator is then always
+// the value of accu_init.
+bool IsBindShapedComprehension(const ComprehensionExpr& comprehension) {
+  return comprehension.loop_step().has_ident_expr() &&
+         comprehension.loop_step().ident_expr().name() ==
+             comprehension.accu_var();
+}
+
+// Returns the types of the local variables visible from `scope`, i.e. the
+// environment for generalizing a binding declared in a child of `scope`.
+//
+// Declared (global) variables are not included: their types can only contain
+// declared type parameters, which are instantiated with fresh type variables
+// at each reference, so they never share inference type variables with a
+// binding.
+std::vector<Type> VisibleLocalVariableTypes(const VariableScope& scope) {
+  std::vector<Type> types;
+  scope.ForEachVisibleVariable(
+      [&](const VariableDecl& decl) { types.push_back(decl.type()); });
+  return types;
+}
+
 using AstType = cel::TypeSpec;
 using Severity = TypeCheckIssue::Severity;
 
@@ -206,7 +229,7 @@ class ResolveVisitor : public AstVisitorBase {
                  const TypeCheckEnv& env, const Ast& ast,
                  TypeInferenceContext& inference_context,
                  std::vector<TypeCheckIssue>& issues,
-                 google::protobuf::Arena* absl_nonnull arena)
+                 google::protobuf::Arena* absl_nonnull arena, bool use_polymorphic_bind)
       : namespace_generator_(std::move(namespace_generator)),
         env_(&env),
         inference_context_(&inference_context),
@@ -214,6 +237,7 @@ class ResolveVisitor : public AstVisitorBase {
         ast_(&ast),
         root_scope_(),
         arena_(arena),
+        use_polymorphic_bind_(use_polymorphic_bind),
         current_scope_(&root_scope_) {}
 
   void PreVisitExpr(const Expr& expr) override {
@@ -298,6 +322,9 @@ class ResolveVisitor : public AstVisitorBase {
     const VariableScope* parent;
     VariableScope* accu_scope;
     VariableScope* iter_scope;
+    // True if the comprehension is missing required parts (already reported
+    // as an issue).
+    bool malformed;
   };
 
   struct FunctionOverloadMatch {
@@ -431,6 +458,19 @@ class ResolveVisitor : public AstVisitorBase {
     return DynType();
   }
 
+  // Get the assigned type of a part of the given comprehension.
+  //
+  // Parts of a malformed comprehension (already reported in
+  // PreVisitComprehension) may be missing; they are treated as errors.
+  Type GetComprehensionPartType(const ComprehensionScope& scope,
+                                const Expr& part) {
+    if (scope.malformed) {
+      auto iter = types_.find(&part);
+      return iter != types_.end() ? iter->second : ErrorType();
+    }
+    return GetDeducedType(&part);
+  }
+
   NamespaceGenerator namespace_generator_;
   const TypeCheckEnv* absl_nonnull env_;
   TypeInferenceContext* absl_nonnull inference_context_;
@@ -438,6 +478,8 @@ class ResolveVisitor : public AstVisitorBase {
   const Ast* absl_nonnull ast_;
   VariableScope root_scope_;
   google::protobuf::Arena* absl_nonnull arena_;
+  // See CheckerOptions::use_polymorphic_bind.
+  bool use_polymorphic_bind_;
 
   // state tracking for the traversal.
   const VariableScope* current_scope_;
@@ -766,6 +808,24 @@ void ResolveVisitor::PostVisitCall(const Expr& expr, const CallExpr& call) {
 
 void ResolveVisitor::PreVisitComprehension(
     const Expr& expr, const ComprehensionExpr& comprehension) {
+  // Hand-crafted ASTs may be missing required parts of the comprehension.
+  std::vector<absl::string_view> missing_fields;
+  if (comprehension.iter_var().empty()) missing_fields.push_back("iter_var");
+  if (!comprehension.has_iter_range()) missing_fields.push_back("iter_range");
+  if (comprehension.accu_var().empty()) missing_fields.push_back("accu_var");
+  if (!comprehension.has_accu_init()) missing_fields.push_back("accu_init");
+  if (!comprehension.has_loop_condition()) {
+    missing_fields.push_back("loop_condition");
+  }
+  if (!comprehension.has_loop_step()) missing_fields.push_back("loop_step");
+  if (!comprehension.has_result()) missing_fields.push_back("result");
+  if (!missing_fields.empty()) {
+    ReportIssue(TypeCheckIssue::CreateError(
+        ast_->ComputeSourceLocation(expr.id()),
+        absl::StrCat("malformed comprehension: missing ",
+                     absl::StrJoin(missing_fields, ", "))));
+  }
+
   std::unique_ptr<VariableScope> accu_scope = current_scope_->MakeNestedScope();
   auto* accu_scope_ptr = accu_scope.get();
 
@@ -776,15 +836,22 @@ void ResolveVisitor::PreVisitComprehension(
   comprehension_vars_.push_back(std::move(accu_scope));
   comprehension_vars_.push_back(std::move(iter_scope));
 
-  comprehension_scopes_.push_back(
-      {&expr, current_scope_, accu_scope_ptr, iter_scope_ptr});
+  comprehension_scopes_.push_back({&expr, current_scope_, accu_scope_ptr,
+                                   iter_scope_ptr,
+                                   /*malformed=*/!missing_fields.empty()});
 }
 
 void ResolveVisitor::PostVisitComprehension(
     const Expr& expr, const ComprehensionExpr& comprehension) {
+  if (comprehension_scopes_.empty()) {
+    status_.Update(absl::InternalError(
+        "Comprehension scope stack is empty in comprehension"));
+    return;
+  }
+  Type result_type = GetComprehensionPartType(comprehension_scopes_.back(),
+                                              comprehension.result());
   comprehension_scopes_.pop_back();
-  types_[&expr] = inference_context_->FullySubstitute(
-      GetDeducedType(&comprehension.result()));
+  types_[&expr] = inference_context_->FullySubstitute(result_type);
 }
 
 void ResolveVisitor::PreVisitComprehensionSubexpression(
@@ -837,21 +904,57 @@ void ResolveVisitor::PostVisitComprehensionSubexpression(
   // the corresponding variables can be referenced.
   switch (comprehension_arg) {
     case ComprehensionArg::ACCU_INIT:
-      scope.accu_scope->InsertVariableIfAbsent(
-          MakeVariableDecl(comprehension.accu_var(),
-                           GetDeducedType(&comprehension.accu_init())));
+      scope.accu_scope->InsertVariableIfAbsent(MakeVariableDecl(
+          comprehension.accu_var(),
+          GetComprehensionPartType(scope, comprehension.accu_init())));
       break;
     case ComprehensionArg::LOOP_CONDITION: {
-      Type condition_type = GetDeducedType(&comprehension.loop_condition());
+      Type condition_type =
+          GetComprehensionPartType(scope, comprehension.loop_condition());
       if (!inference_context_->IsAssignable(condition_type, BoolType())) {
         ReportTypeMismatch(comprehension.loop_condition().id(), BoolType(),
                            condition_type);
       }
       break;
     }
+    case ComprehensionArg::LOOP_STEP: {
+      const VariableDecl* accu_decl =
+          scope.accu_scope->LookupLocalVariable(comprehension.accu_var());
+      if (accu_decl == nullptr) {
+        // Only possible for a malformed comprehension, which is reported in
+        // PreVisitComprehension.
+        break;
+      }
+      // Require the loop step to be assignable to the accumulator. This binds
+      // any free type parameters of accu_init (e.g. `[]` in map/filter).
+      Type accu_type = accu_decl->type();
+      Type step_type =
+          GetComprehensionPartType(scope, comprehension.loop_step());
+      if (!inference_context_->IsAssignable(step_type, accu_type)) {
+        ReportTypeMismatch(comprehension.loop_step().id(), accu_type,
+                           step_type);
+        break;
+      }
+      // With polymorphic bind, for bind-shaped comprehensions (the loop step
+      // is just the accumulator, as in the cel.bind expansion), the
+      // accumulator is a lazily evaluated alias for accu_init. Generalize its
+      // type so that each reference in the result is inferred independently,
+      // like a cel.@block index
+      // (e.g. `cel.bind(x, [], x + [1] == [1] && x + ['a'] == ['a'])`).
+      // Type params shared with variables in the enclosing scope are not
+      // generalized.
+      if (use_polymorphic_bind_ && IsBindShapedComprehension(comprehension)) {
+        scope.accu_scope->UpdateLocalVariableType(
+            comprehension.accu_var(),
+            inference_context_->Generalize(
+                accu_type, VisibleLocalVariableTypes(*scope.parent)));
+      }
+      break;
+    }
     case ComprehensionArg::ITER_RANGE: {
       Type range_type = inference_context_->FullySubstitute(
-          GetDeducedType(&comprehension.iter_range()), /*free_to_dyn=*/false);
+          GetComprehensionPartType(scope, comprehension.iter_range()),
+          /*free_to_dyn=*/false);
       Type iter_type = DynType();   // iter_var for non comprehensions v2.
       Type iter_type1 = DynType();  // iter_var for comprehensions v2.
       Type iter_type2 = DynType();  // iter_var2 for comprehensions v2.
@@ -1266,8 +1369,14 @@ void ResolveVisitor::HandleBlockIndex(const Expr* expr) {
 
   // Block is typically manually assembled from logically separate
   // expressions so fix the type instead of inferring any remaining free type
-  // params as for normal subexpressions.
-  auto type = inference_context_->FinalizeType(GetDeducedType(expr));
+  // params as for normal subexpressions. With polymorphic bind, generalize any
+  // remaining free type params instead: each reference to the index is
+  // inferred independently instead of constraining (or widening) the others.
+  Type type = use_polymorphic_bind_
+                  ? inference_context_->Generalize(
+                        GetDeducedType(expr),
+                        VisibleLocalVariableTypes(*current_scope_))
+                  : inference_context_->FinalizeType(GetDeducedType(expr));
 
   VariableDecl decl = MakeVariableDecl(var_name, std::move(type));
 
@@ -1389,7 +1498,8 @@ absl::StatusOr<ValidationResult> TypeCheckerImpl::CheckImpl(
   TypeInferenceContext type_inference_context(
       arena, options_.enable_legacy_null_assignment);
   ResolveVisitor visitor(std::move(generator), env_, *ast,
-                         type_inference_context, issues, arena);
+                         type_inference_context, issues, arena,
+                         options_.use_polymorphic_bind);
 
   TraversalOptions opts;
   opts.use_comprehension_callbacks = true;
@@ -1434,6 +1544,14 @@ absl::StatusOr<ValidationResult> TypeCheckerImpl::CheckImpl(
   // Apply updates as needed.
   // Happens in a second pass to simplify validating that pointers haven't
   // been invalidated by other updates.
+  std::optional<Type> generic_result_type;
+  if (options_.use_polymorphic_bind && !type_arena.has_value()) {
+    if (auto it = visitor.types().find(&ast->root_expr());
+        it != visitor.types().end()) {
+      generic_result_type =
+          type_inference_context.GeneralizeWithCanonicalNames(it->second);
+    }
+  }
   ValidationResult::TypeMap resolved_types;
   ResolveRewriter rewriter(visitor, type_inference_context, options_,
                            ast->mutable_reference_map(),
@@ -1456,6 +1574,9 @@ absl::StatusOr<ValidationResult> TypeCheckerImpl::CheckImpl(
     // arena is destructed. Only set the resolved type map if we're using the
     // caller's arena.
     result.SetResolvedTypeMap(std::move(resolved_types));
+    if (generic_result_type.has_value()) {
+      result.SetGenericResultType(*std::move(generic_result_type));
+    }
   }
 
   return result;
